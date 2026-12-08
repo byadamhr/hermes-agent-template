@@ -102,6 +102,19 @@ if [ -d "$HONCHO_PGDATA" ] && [ "$(stat -c %u "$HONCHO_PGDATA" 2>/dev/null)" != 
   echo "=== Fixing PostgreSQL data dir ownership (image uid change) ==="
   chown -R postgres:postgres "$HONCHO_PGDATA"
 fi
+
+# Self-heal ownership for the control-path check: hermes >= v0.23.4's TUI
+# gateway_bootstrap refuses to attach when /data/.hermes is not owned by the
+# gateway's uid (root) — "unsafe_control_path" — and this volume has carried
+# uid 999 on /data and /data/.hermes since Sep 2026 (pre-dates the check).
+# Nothing in this image runs as uid 999, so re-owning is always safe; the
+# guard keeps it a no-op on an already-healthy volume.
+for _p in /data /data/.hermes; do
+  if [ -d "$_p" ] && [ "$(stat -c %u "$_p" 2>/dev/null)" != "0" ]; then
+    echo "=== Fixing ownership of $_p (gateway control-path check) ==="
+    chown root:root "$_p"
+  fi
+done
 PG_BIN="/usr/lib/postgresql/15/bin"
 export PGDATA="$HONCHO_PGDATA"
 
@@ -320,7 +333,7 @@ fi
 # hermes config set round-trips. Load once, add all plugins, write once.
 HERMES_CFG="/data/.hermes/config.yaml"
 if [ -f "$HERMES_CFG" ]; then
-  python3 << PYTHON_EOF || echo "⚠️  plugins.enabled YAML update failed (non-fatal)"
+  /usr/bin/python3 << PYTHON_EOF || echo "⚠️  plugins.enabled YAML update failed (non-fatal)"
 import yaml
 cfg = yaml.safe_load(open('$HERMES_CFG'))
 if 'plugins' not in cfg:
