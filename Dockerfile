@@ -64,7 +64,7 @@ RUN apt-get -o Acquire::Retries=3 update && \
     apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
         ca-certificates curl git tini python3 python-is-python3 python3-dev \
         gcc g++ make cmake libffi-dev libolm-dev libatomic1 openssh-client \
-        procps xz-utils tmux && \
+        procps xz-utils tmux gnupg && \
     rm -rf /var/lib/apt/lists/*
 
 # ─── Custom (ours): PostgreSQL 15 + pgvector for self-hosted Honcho ─────────
