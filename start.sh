@@ -225,7 +225,7 @@ if [ -n "$OR_KEY" ]; then
   export LLM_OPENAI_API_KEY="$OR_KEY"
 
   OR_BASE="https://openrouter.ai/api/v1"
-  MIMO_MODEL="xiaomi/mimo-v2.5"
+  MIMO_MODEL="xiaomi/mimo-v2.6-flash"
 
   # Deriver: builds representations and conclusions from messages
   export DERIVER_MODEL_CONFIG__TRANSPORT="openai"
@@ -237,7 +237,7 @@ if [ -n "$OR_KEY" ]; then
   export EMBEDDING_MODEL_CONFIG__MODEL="text-embedding-3-small"
   export EMBEDDING_MODEL_CONFIG__OVERRIDES__BASE_URL="$OR_BASE"
 
-  # Dialectic reasoning levels: all use MiMo v2.5
+  # Dialectic reasoning levels: all use MiMo v2.6-flash
   for LEVEL in minimal low medium high max; do
     export DIALECTIC_LEVELS__${LEVEL}__MODEL_CONFIG__TRANSPORT="openai"
     export DIALECTIC_LEVELS__${LEVEL}__MODEL_CONFIG__MODEL="$MIMO_MODEL"
@@ -257,7 +257,7 @@ if [ -n "$OR_KEY" ]; then
   export DREAM_INDUCTION_MODEL_CONFIG__MODEL="$MIMO_MODEL"
   export DREAM_INDUCTION_MODEL_CONFIG__OVERRIDES__BASE_URL="$OR_BASE"
 
-  echo "=== Honcho LLM configured: MiMo v2.5 via OpenRouter ==="
+  echo "=== Honcho LLM configured: MiMo v2.6-flash via OpenRouter ==="
 else
   echo "=== WARNING: No OpenRouter key found for Honcho LLM ==="
 fi
