@@ -1,5 +1,7 @@
 starlette>=0.40.0
-uvicorn>=0.30.0
+# Floor tracks hermes' own core pin (>=0.31.0 since v2026.8.31, for CIDR-aware
+# forwarded_allow_ips). The image verifies these floors against its frozen base graph.
+uvicorn>=0.31.0
 jinja2>=3.1.0
 python-multipart>=0.0.9
 httpx>=0.27.0
@@ -7,10 +9,8 @@ httpx>=0.27.0
 # hermes's /api/pty, /api/ws, /api/events endpoints. httpx does not speak
 # WebSockets, so we need a dedicated client library.
 websockets>=12.0
-ruamel.yaml>=0.18.0
-python-dotenv>=0.19.0
-psutil>=5.9.0
-openai>=1.0.0
-google-genai>=1.0.0
-anthropic>=0.30.0
-snowballstemmer>=2.0.0
+# NOTE (upgrade v0.23.4): our former extra pins (ruamel.yaml, python-dotenv,
+# psutil, openai, snowballstemmer) are all hermes core dependencies now, and
+# google-genai is lazy-installed at first use — template_helpers' build
+# verification asserts every line here against the frozen graph, so only
+# floors that graph actually installs belong in this file.

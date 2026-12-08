@@ -17,3 +17,8 @@ for-me.md
 # WhatsApp session — contains encryption keys, NEVER commit
 .hermes/platforms/
 node_modules/
+CLAUDE.md
+.playwright-mcp
+to-do.md
+# Maintainer working notes for an upgrade (test checklists); not for template users.
+upgrade-*-test-scenarios.md

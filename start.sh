@@ -1,13 +1,87 @@
 #!/bin/bash
 set -e
 
-# ─── Graceful PostgreSQL shutdown on SIGTERM/SIGINT ─────────────────────────
-# Railway sends SIGTERM on deploy/restart. Without this, PostgreSQL doesn't
-# shut down cleanly and forces WAL recovery on next boot (grows pg_wal/).
-# Note: PG_BIN/HONCHO_PGDATA defined below, so the trap references them at
-# execution time (not definition time), which is fine.
+# Refuse links before seeding directories/stamps. Config and .env are seeded
+# by the preparation worker only after interrupted PM publication is recovered.
+for path in /data/.hermes /data/.hermes/config.yaml /data/.hermes/.env /data/.hermes/profiles \
+            /data/.hermes/.install_method /data/.hermes/auth.json; do
+  if [ -L "$path" ]; then
+    echo "[template-config-migrate] ERROR: refusing symlinked Hermes path: $path" >&2
+    exit 1
+  fi
+done
 
-# /app/patch_websocket_config.sh  # DISABLED: corrupts hermes_state.py on boot
+# Create the directories Hermes expects before the admin server starts.
+# The preparation worker seeds config only after journal recovery. Without these,
+# `hermes dashboard` endpoints that hit logs/, sessions/, cron/, etc. can fail
+# with opaque errors even though no auth is actually involved.
+# NOTE (hermes >= v2026.7.1): several dirs were consolidated and are now
+# resolved via get_hermes_dir("<new>", "<old>"), which returns the NEW path
+# unless the OLD one already has *content*. Seeding an empty legacy stub no
+# longer "claims" it — hermes ignores empty stubs and writes to the new path
+# (upstream #27602). So we seed the NEW paths: pairing -> platforms/pairing,
+# image_cache -> cache/images, audio_cache -> cache/audio. A populated legacy
+# dir from a pre-v2026.7.1 deploy still wins on both sides, so no migration is
+# needed. server.py:_resolve_pairing_dir() mirrors this same rule for the
+# admin panel's Users tab — keep the two in sync on future bumps.
+mkdir -p /data/.hermes/cron /data/.hermes/sessions /data/.hermes/logs \
+         /data/.hermes/memories /data/.hermes/skills /data/.hermes/platforms/pairing \
+         /data/.hermes/hooks /data/.hermes/cache/images /data/.hermes/cache/audio \
+         /data/.hermes/workspace /data/.hermes/skins /data/.hermes/plans \
+         /data/.hermes/home
+
+# Stamp the install method as "docker" so hermes treats this as an immutable
+# container image, not a pip checkout. detect_install_method() reads the
+# code-scoped /opt/hermes-agent/.install_method baked by Dockerfile first, then
+# this home-scoped stamp when running in a container, before .git / pip fallback.
+# Those stamps make the dashboard's "Update Hermes" button refuse an ephemeral
+# in-container pip upgrade, which could desync the Python package from this
+# image's pre-built web_dist/ui-tui bundles. The real upgrade path is to bump
+# HERMES_REF and redeploy. Rewrite this home stamp each boot to self-heal it.
+printf 'docker\n' > /data/.hermes/.install_method
+
+# PM now owns optional dependencies. Keep any legacy lazy-packages directory
+# intact for rollback, but never load its Python 3.12 extensions into 3.14.
+unset HERMES_LAZY_INSTALL_TARGET
+mkdir -p /data/media
+# server.py binds /setup and /health before running template_helpers/prepare_hermes.py under a
+# bounded, visible supervisor. That worker settles interrupted PM publication,
+# refreshes the current image's dependencies and migrates root/named configs
+# before either Hermes child can start.
+
+# Bootstrap OAuth tokens from env var (e.g. xAI Grok SuperGrok).
+# Set HERMES_AUTH_JSON_BOOTSTRAP to the contents of a locally-generated
+# ~/.hermes/auth.json. Written only once — subsequent token refreshes update
+# the file in place on the persistent volume.
+# Created under umask 077 so the tokens are never briefly world-readable
+# between the write and the chmod.
+if [ ! -f /data/.hermes/auth.json ] && [ -n "${HERMES_AUTH_JSON_BOOTSTRAP}" ]; then
+  (umask 077 && printf '%s' "${HERMES_AUTH_JSON_BOOTSTRAP}" > /data/.hermes/auth.json)
+  chmod 600 /data/.hermes/auth.json
+fi
+# Clear stale gateway runtime files left over from the previous container.
+# hermes writes these on start but does not remove them on SIGTERM, and /data
+# is a persistent volume, so they survive into the next boot:
+#   gateway.pid   -> "PID file race lost to another gateway instance"
+#   gateway.lock  -> since v2026.8.27 get_running_pid() also consults the lock,
+#                    and the new cross-profile gate makes `--replace` REFUSE a
+#                    pid it cannot prove owns this HERMES_HOME (gateway/run.py
+#                    "Refusing --replace"), which no retry can clear
+#   gateway.sock  -> a stale control socket blocks the fresh bind; since
+#                    v0.23.4 a failed control-socket bind is FATAL at gateway
+#                    startup, so this sweep is load-bearing
+#   processes.json and each named profile's gateway.pid/processes.json ->
+#                    v0.23.4's own container boot (hermes_cli/container_boot.py
+#                    _STALE_RUNTIME_FILES) clears these per profile: an equal
+#                    PID in a new container is a different process
+# No hermes process can be running here (we are pre-exec in a fresh
+# container), so removing them unconditionally is safe.
+rm -f /data/.hermes/gateway.pid /data/.hermes/gateway.lock /data/.hermes/gateway.sock \
+      /data/.hermes/processes.json
+for profile in /data/.hermes/profiles/*/; do
+  [ -d "$profile" ] && [ ! -L "${profile%/}" ] || continue
+  rm -f "${profile}gateway.pid" "${profile}processes.json"
+done
 
 # ─── PostgreSQL (Honcho backend) ────────────────────────────────────────────
 # Honcho requires PostgreSQL + pgvector. Data lives on /data/honcho-db/
@@ -185,70 +259,17 @@ if [ -d /opt/honcho/.venv ] && [ -f /opt/honcho/src/main.py ]; then
   echo "Honcho deriver PID: $HONCHO_DERIVER_PID"
 fi
 
-# ─── Hermes startup (unchanged from here) ─────────────────────────────────
-
 # Fix: ensure .git ownership matches the current container user.
 # Railway mounts /data as a persistent volume whose ownership can lag behind
 # image changes (e.g. after switching between root and hermes user). Without
 # this, git operations fail with "detected dubious ownership in repository".
 chown -R "$(id -u):$(id -g)" /data/hermes-agent-template/.git 2>/dev/null || true
 
-# Mirror dashboard-ref-only's startup: create every directory hermes expects
-# and seed a default config.yaml if the volume is empty. Without these,
-# `hermes dashboard` endpoints that hit logs/, sessions/, cron/, etc. can fail
-# with opaque errors even though no auth is actually involved.
-mkdir -p /data/.hermes/cron /data/.hermes/sessions /data/.hermes/logs \
-         /data/.hermes/memories /data/.hermes/skills /data/.hermes/pairing \
-         /data/.hermes/hooks /data/.hermes/image_cache /data/.hermes/audio_cache \
-         /data/.hermes/workspace /data/.hermes/skins /data/.hermes/plans \
-         /data/.hermes/home \
-         /data/media
-
-if [ ! -f /data/.hermes/config.yaml ] && [ -f /opt/hermes-agent/cli-config.yaml.example ]; then
-  cp /opt/hermes-agent/cli-config.yaml.example /data/.hermes/config.yaml
-fi
-
-[ ! -f /data/.hermes/.env ] && touch /data/.hermes/.env
-
-# DISABLED: mmap_size sed patch corrupted hermes_state.py on every boot
-# The patch attempted to add PRAGMA mmap_size but broke Python indentation
-# Commenting out to allow hermes-agent to work with default SQLite config
-# STATE_PY="/opt/hermes-agent/hermes_state.py"
-# if [ -f "$STATE_PY" ] && ! grep -q "mmap_size" "$STATE_PY" 2>/dev/null; then
-#   sed -i '/PRAGMA foreign_keys=ON/a\                # Memory-mapped I/O: OS manages SQLite pages via page cache.\n                # Under pressure, cold DB pages evict to disk automatically.\n                self._conn.execute("PRAGMA mmap_size=268435456")' "$STATE_PY" 2>/dev/null || true
-#   # Clear Python bytecode cache so the patched file is imported fresh
-#   find /opt/hermes-agent -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
-# fi
-
 # Re-apply cost footer patch (adds cost + tokens to runtime footer).
 # /opt/hermes-agent/ is rebuilt on every Railway deploy, so this must
 # be re-applied each boot. The skill script lives on persistent /data/.
 if [ -f /data/.hermes/skills/devops/cost-footer-patch/scripts/apply_patch.sh ]; then
   bash /data/.hermes/skills/devops/cost-footer-patch/scripts/apply_patch.sh 2>&1 || true
-fi
-
-# Re-apply plugin security override: v0.17.0 added a security gate (GHSA-5qr3-c538-wm9j)
-# that blocks user-installed plugins from importing Python API routes. Our media and
-# synapse plugins live under ~/.hermes/plugins/ (user source) and need their API routes.
-# Patch: remove 'user' from the non-bundled blocklist so user plugin APIs are mounted.
-# Uses sed (not python3) for reliability in shell context. Idempotent — safe to run
-# even if the patch was already applied (sed is a no-op when pattern is absent).
-WEB_PY="/opt/hermes-agent/hermes_cli/web_server.py"
-if [ -f "$WEB_PY" ]; then
-  # Always clear bytecode cache to ensure the patched .py is imported fresh
-  find /opt/hermes-agent -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
-  # Apply patch if "user" is still in the blocklist
-  if grep -q '"user"' "$WEB_PY" 2>/dev/null; then
-    sed -i 's/frozenset({"user", "project"})/frozenset({"project"})/' "$WEB_PY"
-    # Verify the patch applied
-    if grep -q 'frozenset({"project"})' "$WEB_PY" && ! grep -q '"user"' "$WEB_PY"; then
-      echo "=== Plugin security override applied (user-installed API routes re-enabled) ==="
-    else
-      echo "WARNING: Plugin security override may not have applied correctly"
-    fi
-  else
-    echo "=== Plugin security override already applied ==="
-  fi
 fi
 
 # Disable Telegram bot identity refresh loop — it calls getMe() every 5 min
@@ -264,30 +285,6 @@ if [ -f "$TG_ADAPTER" ] && grep -q "_BOT_IDENTITY_TTL_SECONDS = 300" "$TG_ADAPTE
 else
   echo "=== Telegram identity refresh already patched or file not found ==="
 fi
-
-# Bootstrap OAuth tokens from env var (e.g. xAI Grok SuperGrok).
-# Set HERMES_AUTH_JSON_BOOTSTRAP to the contents of a locally-generated
-# ~/.hermes/auth.json. Written only once — subsequent token refreshes update
-# the file in place on the persistent volume.
-if [ ! -f /data/.hermes/auth.json ] && [ -n "${HERMES_AUTH_JSON_BOOTSTRAP}" ]; then
-  printf '%s' "${HERMES_AUTH_JSON_BOOTSTRAP}" > /data/.hermes/auth.json
-  chmod 600 /data/.hermes/auth.json
-fi
-
-# Clear any stale gateway PID file left over from the previous container.
-# `hermes gateway` writes /data/.hermes/gateway.pid on start but does not
-# remove it on SIGTERM. Since /data is a persistent volume, the file
-# survives container restarts and causes every subsequent boot to exit with
-# "ERROR gateway.run: PID file race lost to another gateway instance".
-# No hermes process can be running at this point (we're pre-exec in a fresh
-# container), so removing the file unconditionally is safe.
-rm -f /data/.hermes/gateway.pid
-
-# Stamp install method as "docker" so the dashboard's "Update Hermes" button
-# refuses with the pull-a-fresh-image message. The real upgrade path is
-# bumping HERMES_REF in the Dockerfile and redeploying.
-mkdir -p "$HERMES_HOME"
-echo "docker" > "$HERMES_HOME/.install_method"
 
 # Install Python dependencies for translation scripts
 if [ -f /data/media/scripts/requirements.txt ]; then
@@ -324,7 +321,7 @@ elif not isinstance(cfg['plugins']['enabled'], list):
     cfg['plugins']['enabled'] = []
 
 # Add plugins if not already present
-for plug in ['media', 'synapse', 'tryon', 'gamma']:
+for plug in ['media', 'synapse', 'tryon']:
     if plug not in cfg['plugins']['enabled']:
         cfg['plugins']['enabled'].append(plug)
         print(f"Added {plug} to plugins.enabled")
@@ -334,6 +331,13 @@ with open('$HERMES_CFG', 'w') as f:
     yaml.dump(cfg, f, default_flow_style=False)
 PYTHON_EOF
 fi
+
+# HERMES_DASHBOARD_PUBLIC_URL is deliberately NOT exported here. server.py owns
+# it: build_hermes_env() sets it only alongside the basic-auth credentials that
+# satisfy hermes' auth gate. Declaring the URL without them makes the dashboard
+# SystemExit at startup (v2026.8.27's should_require_dashboard_auth), and since
+# Dashboard has no respawn supervisor every proxied page 503s until redeploy
+# while /setup and /health stay green. Setting it here would skip that pairing.
 
 # Auto-sync dashboard plugins from the repo into hermes's plugin directory.
 # The Dockerfile doesn't COPY plugins/ (it's dev-time code in the repo), but
@@ -408,7 +412,7 @@ cleanup() {
   echo "=== Cleanup complete ==="
 }
 trap cleanup SIGTERM SIGINT
-python /app/server.py &
+/opt/hermes/wrapper-venv/bin/python -E -s /app/server.py &
 SERVER_PID=$!
 # If server exits on its own, clean up PG and exit with the server's code
 wait "$SERVER_PID"

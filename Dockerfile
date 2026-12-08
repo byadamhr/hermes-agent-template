@@ -1,122 +1,150 @@
-FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
-# Pin to a specific digest for reproducible builds, e.g.:
-#   FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim@sha256:<DIGEST>
-# To get the current digest, run:
-#   docker pull ghcr.io/astral-sh/uv:python3.12-bookworm-slim
-#   docker inspect --format='{{index .RepoDigests 0}}' ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+# Hermes v2026.9.21 introduced a SQLite build without the upstream WAL-reset
+# corruption bug. Debian's older shared SQLite remains affected. Build the
+# same pinned SQLite release and feature
+# set as Hermes' official image. Both stages use the same pinned Debian base
+# (v0.23.4 moved its official image to this trixie digest) so the replacement
+# shared library matches the runtime libc. PM's Python embeds its own fixed
+# SQLite3.53.1; the helper verifies that interpreter too.
+FROM debian:trixie-20261020@sha256:4c25275446ca371766b8b093c696782eabce06263fccacb8d5d813b3dc44b308 AS sqlite_build
+ARG SQLITE_AUTOCONF_VERSION=3530400
+ARG SQLITE_SHA256=0e9483900e92cd5de8fd48d16bf9200145a61f7fd5be542a5ac81d8a9516eb9c
+RUN apt-get -o Acquire::Retries=3 update && \
+    apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+        build-essential ca-certificates curl && \
+    rm -rf /var/lib/apt/lists/* && \
+    (curl -fsSL --retry 1 --retry-all-errors --connect-timeout 15 --max-time 60 \
+        -o /tmp/sqlite.tar.gz \
+        "https://sqlite.org/2026/sqlite-autoconf-${SQLITE_AUTOCONF_VERSION}.tar.gz" || \
+     curl -fsSL --retry 3 --retry-all-errors --connect-timeout 15 --max-time 120 \
+        -o /tmp/sqlite.tar.gz \
+        "https://sources.buildroot.net/sqlite/sqlite-autoconf-${SQLITE_AUTOCONF_VERSION}.tar.gz") && \
+    printf '%s  %s\n' "${SQLITE_SHA256}" /tmp/sqlite.tar.gz > /tmp/sqlite.sha256 && \
+    sha256sum -c /tmp/sqlite.sha256 && \
+    tar -xzf /tmp/sqlite.tar.gz -C /tmp && \
+    cd "/tmp/sqlite-autoconf-${SQLITE_AUTOCONF_VERSION}" && \
+    CFLAGS="-O2 \
+    -DSQLITE_ENABLE_FTS3 \
+    -DSQLITE_ENABLE_FTS3_PARENTHESIS \
+    -DSQLITE_ENABLE_FTS4 \
+    -DSQLITE_ENABLE_FTS5 \
+    -DSQLITE_ENABLE_RTREE \
+    -DSQLITE_ENABLE_GEOPOLY \
+    -DSQLITE_ENABLE_COLUMN_METADATA \
+    -DSQLITE_ENABLE_UNLOCK_NOTIFY \
+    -DSQLITE_ENABLE_DBSTAT_VTAB \
+    -DSQLITE_ENABLE_DBPAGE_VTAB \
+    -DSQLITE_ENABLE_MATH_FUNCTIONS \
+    -DSQLITE_ENABLE_PREUPDATE_HOOK \
+    -DSQLITE_ENABLE_SESSION \
+    -DSQLITE_SECURE_DELETE \
+    -DSQLITE_THREADSAFE=1 \
+    -DSQLITE_MAX_VARIABLE_NUMBER=250000" \
+    ./configure --prefix=/opt/sqlite-fixed --disable-static && \
+    make -j"$(nproc)" && \
+    make install
 
-# Which hermes-agent revision to install. Accepts any git ref the upstream
-# repo publishes — a release tag (recommended for reproducibility) or a
-# branch name (`main`) for bleeding edge.
-#
-# To bump: check https://github.com/NousResearch/hermes-agent/releases for the
-# newest tag (format `vYYYY.M.D`, optionally with a `.PATCH` suffix, e.g.
-# `v2026.5.29.2`) and update the default below. Use `main` only if you accept
-# that every rebuild can pull arbitrary new upstream commits.
-ARG HERMES_REF=v2026.9.24
+FROM debian:trixie-20261020@sha256:4c25275446ca371766b8b093c696782eabce06263fccacb8d5d813b3dc44b308
 
-# tini = tiny init that we run as PID 1. Without it, hermes's grandchild
-# processes (MCP stdio servers, git, bun, browser daemons spawned by tools)
-# reparent to PID 1 when their parents exit and pile up as zombies. After
-# weeks of uptime that exhausts the kernel's PID table → "fork: cannot
-# allocate memory" and the container dies. tini reaps zombies in the
-# background and forwards SIGTERM/SIGINT to our entrypoint so Railway's
-# stop signal still triggers our graceful shutdown. Standard container init
-# (same as Docker's `--init` flag and Kubernetes' pause container).
-#
-# Node.js is required only at build time to compile the Hermes React dashboard.
-# We strip the source + apt lists afterwards to keep the image lean.
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends curl ca-certificates git tini libatomic1 && \
-    curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && \
-    apt-get install -y --no-install-recommends nodejs && \
+ARG HERMES_REF=v0.23.4
+ENV HERMES_REF=${HERMES_REF} \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    HERMES_RUNTIME_DIR=/opt/hermes/tools \
+    LD_LIBRARY_PATH=/usr/local/lib \
+    CC=gcc CXX=g++ \
+    HERMES_GATEWAY_LOCK_DIR=/tmp/hermes-gateway-locks
+
+# The distro Python bootstraps PM; the application uses PM's checksum-verified
+# Python/uv/Node/npm/pnpm pins from this release's lock. Keep tini as our
+# supervisor. v0.23.4's official image adds tmux: the bundled hermes-agent
+# skill's interactive-spawning recipe needs it ("tmux: command not found").
+# The gateway lock dir is image-wide (not only in build_hermes_env) so a
+# `railway ssh` shell's `hermes gateway status` looks where the gateway writes.
+RUN apt-get -o Acquire::Retries=3 update && \
+    apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+        ca-certificates curl git tini python3 python-is-python3 python3-dev \
+        gcc g++ make cmake libffi-dev libolm-dev libatomic1 openssh-client \
+        procps xz-utils tmux && \
     rm -rf /var/lib/apt/lists/*
 
-# Install PostgreSQL 15 + pgvector for Honcho self-hosting.
-# Adds the official PostgreSQL apt repo for bookworm, installs the server
-# and the pgvector extension. Data directory lives on /data volume so it
-# survives redeployments. Adds ~50MB to the image.
+# ─── Custom (ours): PostgreSQL 15 + pgvector for self-hosted Honcho ─────────
+# Data directory lives on the /data volume so it survives redeployments
+# (~50MB in the image). trixie-pgdg, NOT bookworm-pgdg: the base image moved
+# to trixie with v0.23.4.
 RUN curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
       | gpg --dearmor -o /etc/apt/keyrings/postgresql.gpg && \
-    echo "deb [signed-by=/etc/apt/keyrings/postgresql.gpg] http://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" \
+    echo "deb [signed-by=/etc/apt/keyrings/postgresql.gpg] http://apt.postgresql.org/pub/repos/apt trixie-pgdg main" \
       > /etc/apt/sources.list.d/pgdg.list && \
     apt-get update && \
     apt-get install -y --no-install-recommends \
       postgresql-15 postgresql-15-pgvector && \
     rm -rf /var/lib/apt/lists/*
 
-# Install hermes-agent (provides the `hermes` CLI) and pre-build its React
-# dashboard so `hermes dashboard` has nothing to build at runtime.
-#
-# [all] in v2026.5.29.2: cron, cli, dev, pty, mcp, homeassistant, sms, acp,
-# google, web, youtube. Messaging platforms, TTS, and other heavy backends
-# are now lazy-installed by hermes at first use. We pre-install the ones
-# this template actually uses so first-message latency is instant.
-# When bumping HERMES_REF, re-check hermes-agent's pyproject.toml [all] and
-# the extras below against the new release's pyproject.toml.
-RUN git clone --depth 1 --branch ${HERMES_REF} https://github.com/NousResearch/hermes-agent.git /opt/hermes-agent && \
-    cd /opt/hermes-agent && \
-    uv pip install --system --no-cache -e ".[all,messaging,tts-premium,honcho,bedrock,anthropic,edge-tts,hindsight]" && \
-    cd /opt/hermes-agent/web && \
-    npm install --silent && \
-    npm run build && \
-    cd /opt/hermes-agent/ui-tui && \
-    npm install --silent --no-fund --no-audit --progress=false && \
-    npm run build && \
-    git -C /opt/hermes-agent rev-parse HEAD > /hermes-commit.txt && \
-    rm -rf /opt/hermes-agent/web /opt/hermes-agent/.git /root/.npm
+COPY --from=sqlite_build /opt/sqlite-fixed/lib/libsqlite3.so.3.53.4 /usr/local/lib/
+RUN ln -sf libsqlite3.so.3.53.4 /usr/local/lib/libsqlite3.so.0 && \
+    ln -sf libsqlite3.so.3.53.4 /usr/local/lib/libsqlite3.so && \
+    printf '/usr/local/lib\n' > /etc/ld.so.conf.d/000-sqlite-fixed.conf && \
+    ldconfig
 
-# Why pre-build ui-tui (and why we don't delete it after):
-# - The dashboard's embedded Chat tab spawns `node ui-tui/dist/entry.js`
-#   on every WebSocket connect to /api/pty.
-# - Without HERMES_TUI_DIR, hermes's _make_tui_argv falls through to the
-#   npm install + build path (since git-editable installs don't have the
-#   bundled tui_dist/ that PyPI wheels include), adding 30-60s to the
-#   first chat-open and blocking the asyncio event loop.
-# - Pre-building at image time surfaces build failures here rather than
-#   at user request time, and makes first-chat-open instant.
-# - We keep ui-tui/ entirely (node_modules + dist + src) so HERMES_TUI_DIR
-#   can point at it (see below).
+# A parent payload manifest is required by PM's fresh/fallback child launchers.
+# /opt/hermes-agent remains available as a compatibility link after assembly.
+RUN git clone --depth 1 --branch "${HERMES_REF}" \
+        https://github.com/NousResearch/hermes-agent.git /opt/hermes/repo && \
+    if [ "${HERMES_REF}" = v0.23.4 ]; then \
+        test "$(git -C /opt/hermes/repo rev-parse HEAD)" = \
+            8fc0374447313e276f6b9a2764bfc750190c966a; \
+    fi
+WORKDIR /opt/hermes/repo
+COPY template_helpers/build_hermes_image.py /app/template_helpers/build_hermes_image.py
+COPY requirements.txt /app/requirements.txt
+RUN python3 /app/template_helpers/build_hermes_image.py tools
 
-# Clone Honcho server for self-hosting.
-# Honcho is AGPL-3.0. We install it in /opt/honcho with its own venv so
-# Hermes and Honcho dependencies stay isolated. The deriver worker and
-# FastAPI server run from this venv.
-RUN git clone --depth 1 https://github.com/plastic-labs/honcho.git /opt/honcho && \
+# ─── Custom (ours): Honcho server for self-hosting ───────────────────────────
+# Honcho is AGPL-3.0. It runs in its own venv (/opt/honcho) so Hermes and
+# Honcho dependencies stay isolated; start.sh launches the API server, deriver
+# worker and migrations from it. uv is bootstrapped standalone because the base
+# image has no uv at this point (PM's uv lands under /opt/hermes/bin, and PATH
+# for it is set further below). --python 3.13 matches honcho's uv.lock; trixie's
+# distro python3 is 3.13, and uv downloads 3.13 if the distro one is unsuitable.
+RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh && \
+    git clone --depth 1 https://github.com/plastic-labs/honcho.git /opt/honcho && \
     cd /opt/honcho && \
-    uv sync --no-group dev --python 3.13 && \
+    /usr/local/bin/uv sync --no-group dev --python 3.13 && \
     rm -rf /opt/honcho/.git /opt/honcho/tests
 
-COPY requirements.txt /app/requirements.txt
-RUN uv pip install --system --no-cache -r /app/requirements.txt
+# Freeze the declared release graph and its exact baked-extra baseline. No raw
+# pip/uv mutations follow it. The retired honcho extra belongs to its plugin.
+RUN python3 /app/template_helpers/build_hermes_image.py dependencies
+ENV HERMES_PYTHON=/opt/hermes/venv/bin/python
+RUN python3 /app/template_helpers/build_hermes_image.py frontends && \
+    python3 /app/template_helpers/build_hermes_image.py assemble && \
+    python3 /app/template_helpers/build_hermes_image.py verify && \
+    rm -rf /root/.cache /root/.hermes /root/.npm /root/.local/share/pnpm /root/.local/state/pnpm && \
+    find /opt/hermes/uv-cache ! -type l -perm -0002 -exec chmod o-w {} +
 
-RUN mkdir -p /data/.hermes
+# ─── Custom (ours): suppress Git "dubious ownership" on the /data volume ─────
+# Railway mounts /data as a persistent volume; .git/ ownership there can
+# mismatch the container user across deployments, breaking every git command
+# (repo auto-sync + pushes from inside the container). --system writes
+# /etc/gitconfig, which applies regardless of the runtime HOME=/data.
+RUN git config --system --add safe.directory '*'
 
-# Fix: suppress Git's "dubious ownership" check on /data volume.
-# Railway mounts /data as a persistent volume. Ownership of .git/ on that
-# volume can mismatch the container user across deployments (e.g. when the
-# image switches between root and a non-root user). Without this, any git
-# operation (push, pull, status) fails with "detected dubious ownership".
-RUN git config --global --add safe.directory '*'
-
+# The admin server uses only the image-owned wrapper/base environment. PM may
+# select new application generations without changing its dependency imports.
+ENV PATH="/opt/hermes/bin:/opt/hermes/wrapper-venv/bin:${PATH}" \
+    HOME=/data \
+    HERMES_HOME=/data/.hermes \
+    HERMES_TUI_DIR=/opt/hermes/ui-tui
+# Login shells (`railway ssh`, the dashboard terminal's `bash -l`) reset PATH
+# from /etc/profile and would lose the image's `hermes` launcher.
+RUN mkdir -p /data/.hermes && \
+    printf '%s\n' 'case ":$PATH:" in *:/opt/hermes/bin:*) ;; *) PATH="/opt/hermes/bin:/opt/hermes/wrapper-venv/bin:$PATH" ;; esac' \
+        'export PATH' > /etc/profile.d/hermes.sh
 COPY server.py /app/server.py
+COPY template_helpers/ /app/template_helpers/
 COPY templates/ /app/templates/
 COPY start.sh /app/start.sh
-COPY patch_websocket_config.sh /app/patch_websocket_config.sh
-RUN chmod +x /app/start.sh /app/patch_websocket_config.sh
+RUN chmod +x /app/start.sh
 
-ENV HOME=/data
-ENV HERMES_HOME=/data/.hermes
-
-# Points hermes at our pre-built TUI bundle. hermes's _make_tui_argv checks
-# HERMES_TUI_DIR first: if dist/entry.js exists there, it skips the npm
-# install/build entirely. This is the official packager path (Nix uses it too)
-# and avoids the 30-60s npm bootstrap that git-editable installs would otherwise
-# trigger on first /chat connection.
-ENV HERMES_TUI_DIR=/opt/hermes-agent/ui-tui
-
-# tini wraps start.sh so it runs as PID 1's child instead of as PID 1 itself.
-# `-g` propagates signals to the whole process group so `docker stop` /
-# Railway's SIGTERM cleanly terminates the entire tree, not just start.sh.
 ENTRYPOINT ["/usr/bin/tini", "-g", "--"]
 CMD ["/app/start.sh"]
