@@ -320,7 +320,7 @@ fi
 # hermes config set round-trips. Load once, add all plugins, write once.
 HERMES_CFG="/data/.hermes/config.yaml"
 if [ -f "$HERMES_CFG" ]; then
-  python3 << PYTHON_EOF 2>/dev/null
+  python3 << PYTHON_EOF || echo "⚠️  plugins.enabled YAML update failed (non-fatal)"
 import yaml
 cfg = yaml.safe_load(open('$HERMES_CFG'))
 if 'plugins' not in cfg:

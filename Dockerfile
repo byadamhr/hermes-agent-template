@@ -62,7 +62,7 @@ ENV HERMES_REF=${HERMES_REF} \
 # `railway ssh` shell's `hermes gateway status` looks where the gateway writes.
 RUN apt-get -o Acquire::Retries=3 update && \
     apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-        ca-certificates curl git tini python3 python-is-python3 python3-dev \
+        ca-certificates curl git tini python3 python-is-python3 python3-dev python3-yaml \
         gcc g++ make cmake libffi-dev libolm-dev libatomic1 openssh-client \
         procps xz-utils tmux gnupg && \
     rm -rf /var/lib/apt/lists/*
