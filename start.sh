@@ -91,6 +91,17 @@ HONCHO_PGDATA="/data/honcho-db"
 HONCHO_DB_USER="honcho"
 HONCHO_DB_PASS="honcho"
 HONCHO_DB_NAME="honcho"
+
+# Self-heal ownership: the postgres uid differs between Debian bases
+# (old bookworm image: uid 100, new trixie-pgdg: different uid), while the
+# data dir on the persistent volume keeps whatever owner it was created with.
+# Without this, `su - postgres -c pg_ctl` fails with "could not open PID
+# file: Permission denied" and the container crash-loops on first boot in a
+# new image. No-op when the owner already matches.
+if [ -d "$HONCHO_PGDATA" ] && [ "$(stat -c %u "$HONCHO_PGDATA" 2>/dev/null)" != "$(id -u postgres)" ]; then
+  echo "=== Fixing PostgreSQL data dir ownership (image uid change) ==="
+  chown -R postgres:postgres "$HONCHO_PGDATA"
+fi
 PG_BIN="/usr/lib/postgresql/15/bin"
 export PGDATA="$HONCHO_PGDATA"
 
