@@ -310,6 +310,13 @@ else
   echo "=== Telegram identity refresh already patched or file not found ==="
 fi
 
+# Apply every /opt/hermes-agent source patch via the loud driver: applied/already/FAILED
+# per patch + a BOOT_PATCHES summary in boot.log; always exit 0 so a boot can never break.
+# Covers the telegram TTL above, MCP HTTP idle-recycle (Railway sleep), cost footer, vision.
+if [ -f /data/.hermes/boot/apply_patches.py ]; then
+  python3 /data/.hermes/boot/apply_patches.py 2>&1 || true
+fi
+
 # Install Python dependencies for translation scripts
 if [ -f /data/media/scripts/requirements.txt ]; then
   pip install -q -r /data/media/scripts/requirements.txt 2>/dev/null || true
